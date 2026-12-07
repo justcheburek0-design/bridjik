@@ -86,6 +86,7 @@ async def on_shutdown(container: Container):
     if search_task:
         search_task.cancel()
         await asyncio.gather(search_task, return_exceptions=True)
+    await container.search_archive.close()
     await container.reminders.close()
     await container.telegram_history.close()
     log.info("bot.shutting_down")

@@ -49,6 +49,7 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(r['link'] is None for r in result['results']))
             archive.ingest(7, [(1, 'A', False, 'Обновлённое сообщение')])
             self.assertEqual(archive.db.execute('SELECT vector FROM messages WHERE chat=7 AND id=1').fetchone()[0], None)
+            await archive.close()
             archive.db.close()
             reopened = SearchArchive(path, history, None)
             self.assertEqual(reopened.db.execute('SELECT count(*) FROM messages').fetchone()[0], 3)

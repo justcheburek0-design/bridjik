@@ -8,21 +8,22 @@ import logging
 import sqlite3
 import time
 
-import numpy as np
-from fastembed import TextEmbedding
+from pathlib import Path
+from infrastructure.search_embeddings import EmbeddingWorker
+from infrastructure.search_ranking import install_fts, rank
 from telethon import functions, types, utils
 from telethon.errors import FloodWaitError
 
 from utils.time import timestamp_message
 
 log = logging.getLogger(__name__)
-MODEL = 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 
 
 class SearchArchive:
     def __init__(self, path, history, local):
         self.history, self.local = history, local
-        self.db = sqlite3.connect(path)
+        self.path = Path(path).resolve()
+        self.db = sqlite3.connect(self.path)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS messages(
@@ -44,6 +45,7 @@ class SearchArchive:
             self.db.execute('UPDATE messages SET sent_at=? WHERE chat=? AND id=?',
                             (self.message_date(text), chat, mid))
         self.db.commit()
+        install_fts(self.db)
         self.model = None
         self.busy = asyncio.Lock()
         self.retry_at = 0
@@ -59,9 +61,11 @@ class SearchArchive:
         return re.sub(r'^\[Время сообщения: [^\]]*\]\s*', '', text)
 
     async def initialize(self):
-        self.model = await asyncio.to_thread(
-            TextEmbedding, model_name=MODEL,
-            cache_dir=str(self.history.config.DATA_DIR / 'embedding-models'), threads=2)
+        self.model = EmbeddingWorker(self.history.config.DATA_DIR / 'embedding-models')
+
+    async def close(self):
+        if self.model:
+            await self.model.close()
 
     def seed(self):
         for chat, rows in self.local._logs.items():
@@ -85,15 +89,16 @@ class SearchArchive:
 
     async def embed_pending(self, chat=None):
         rows = self.db.execute('SELECT chat,id,text FROM messages WHERE vector IS NULL'
-                               + (' AND chat=?' if chat is not None else '') + ' LIMIT 64',
+                               + (' AND chat=?' if chat is not None else '') + ' LIMIT 8',
                                (chat,) if chat is not None else ()).fetchall()
         if not rows:
             return
         async with self.busy:
-            vectors = await asyncio.to_thread(lambda: list(self.model.embed(
-                [self.content(r[2])[:6000] for r in rows])))
-        self.db.executemany('UPDATE messages SET vector=? WHERE chat=? AND id=?',
-                            [(np.asarray(v, dtype=np.float32).tobytes(), r[0], r[1])
+            if self.model is None:
+                await self.initialize()
+            vectors = await self.model.embed([self.content(r[2])[:6000] for r in rows])
+        self.db.executemany('UPDATE messages SET vector=? WHERE chat=? AND id=? AND text=?',
+                            [(v, r[0], r[1], r[2])
                              for r, v in zip(rows, vectors)])
         self.db.commit()
 
@@ -133,23 +138,16 @@ class SearchArchive:
         if not query.strip():
             return {'error': 'Empty query'}
         if not self.model:
-            return {'error': 'Search index is initializing'}
+            await self.initialize()
         self.db.execute('UPDATE coverage SET priority_until=? WHERE chat=?', (time.time()+120, chat))
         self.db.commit()
-        await self.embed_pending(chat)
-        async with self.busy:
-            vector = await asyncio.to_thread(lambda: next(iter(self.model.embed([query[:2000]]))))
-        # Stream rows to bound memory independently of total archive size.
-        best = []
-        for mid, author, text, blob, is_bot in self.db.execute(
-            'SELECT id,author,text,vector,is_bot FROM messages WHERE chat=? AND vector IS NOT NULL', (chat,)):
-            v = np.frombuffer(blob, dtype=np.float32)
-            score = float(np.dot(v, vector) / max(float(np.linalg.norm(v)*np.linalg.norm(vector)), 1e-12))
-            if score < 0.30:
-                continue
-            score -= 0.18 if is_bot else 0
-            best.append((score, mid, author, text))
-            best = sorted(best, reverse=True)[:40]
+        vector = None
+        try:
+            async with self.busy:
+                vector = (await self.model.embed([query[:2000]]))[0]
+        except Exception:
+            log.exception('search.embedding_failed; using lexical search')
+        best = await asyncio.to_thread(rank, self.path, chat, query, vector)
         total, indexed, oldest = self.db.execute(
             'SELECT count(*),count(vector),min(id) FROM messages WHERE chat=?', (chat,)).fetchone()
         coverage = self.db.execute('SELECT cursor,scanned FROM coverage WHERE chat=?', (chat,)).fetchone()
@@ -168,7 +166,7 @@ class SearchArchive:
             results.append(dict(message_id=mid, author=author, text=text[:3500], sent_at=self.message_date(text), score=round(score, 4),
                                 link=link, neighbors=neighbors))
         dates = self.db.execute('SELECT min(sent_at),max(sent_at) FROM messages WHERE chat=?', (chat,)).fetchone()
-        return dict(results=results, relevance_verified=reranked, stored=total, indexed=indexed, oldest_message_id=oldest,
+        return dict(results=results, score_kind='reciprocal_rank_fusion', relevance_verified=reranked, stored=total, indexed=indexed, oldest_message_id=oldest,
                     oldest_message_date=dates[0], newest_message_date=dates[1],
                     current_time=datetime.now(ZoneInfo('Europe/Moscow')).isoformat(),
                     history_scan_complete=bool(coverage and coverage[0] == 0),
@@ -217,9 +215,9 @@ class SearchArchive:
             log.warning('search.backfill_flood_wait seconds=%s', exc.seconds)
         except Exception as exc:
             self.db.execute('UPDATE coverage SET retry_after=?,last_error=? WHERE chat=?',
-                            (time.time() + 300, type(exc).__name__, chat))
+                            (time.time() + (3600 if isinstance(exc, ValueError) else 300), type(exc).__name__, chat))
             self.db.commit()
-            log.warning('search.backfill_failed chat=%s error=%s', chat, type(exc).__name__)
+            log.exception('search.backfill_failed chat=%s error=%s', chat, type(exc).__name__)
 
     async def run(self):
         while True:
@@ -227,9 +225,7 @@ class SearchArchive:
                 if not self.model:
                     await self.initialize()
                 self.seed()
-                for _ in range(4):
-                    await self.embed_pending()
-                    await asyncio.sleep(0)
+                await self.embed_pending()
                 await self.backfill()
             except Exception as exc:
                 log.warning('search.worker_failed error=%s', type(exc).__name__)

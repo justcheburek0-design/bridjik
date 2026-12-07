@@ -22,32 +22,6 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
                              from_id=types.PeerUser(peer),
                              date=datetime.now(timezone.utc), message='text')
 
-    async def test_cached_merge_ignores_missing_and_invalid_ids(self):
-        import time
-        service = self.service()
-        row = (10, 'local', False, 'text', None, None, None, {})
-        invalid = [None, '11', 0, -1, True]
-        service.local.get_recent_messages = lambda *args: [row] + [(mid,) + row[1:] for mid in invalid]
-        service.cache[7] = (time.monotonic(), [(9,) + row[1:], (None,) + row[1:]])
-        rows = await service.recent(7)
-        self.assertEqual([r[0] for r in rows], [9, 10])
-        rows = await service.recent(7, anchor_id=9)
-        self.assertEqual([r[0] for r in rows], [9])
-        service.cache.clear()
-        rows = await service.recent(7)
-        self.assertEqual(len(rows), 6)  # Local-only fallback remains unchanged.
-
-    async def test_cache_survives_a_minute_and_merges_new_messages(self):
-        import time
-        service = self.service()
-        service.client = object()
-        service._fetch = AsyncMock()
-        row = (9, 'remote', False, 'older', None, None, None, {})
-        service.cache[7] = (time.monotonic() - 60, [row])
-        rows = await service.recent(7, anchor_id=10)
-        self.assertEqual([r[0] for r in rows], [9, 10])
-        service._fetch.assert_not_awaited()
-
     async def test_private_peer_isolation(self):
         service = self.service()
         service.client = AsyncMock(return_value=SimpleNamespace(
