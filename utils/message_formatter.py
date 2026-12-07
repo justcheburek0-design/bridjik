@@ -10,7 +10,11 @@ from utils.message_media import combine_text_and_media, get_media_description
 def build_message_text_for_save(message: types.Message, prompt: str) -> str:
     """Формирует текст сообщения для сохранения в историю/лог."""
     media_desc = get_media_description(message)
-    return combine_text_and_media(prompt, media_desc) or "(пусто)"
+    text = combine_text_and_media(prompt, media_desc) or "(пусто)"
+    if getattr(message, "forward_origin", None) is not None:
+        from utils.forward_context import forward_context
+        text = forward_context(message) + "\n" + text
+    return text
 
 
 def format_chat_history_entry(role: str, text: str) -> str:

@@ -1,6 +1,9 @@
 """Google Gemini API client."""
 
 import asyncio
+import os
+import base64
+import aiohttp
 import logging
 
 import google.generativeai as genai
@@ -16,11 +19,37 @@ class GeminiAPI:
         self.model = model
         genai.configure(api_key=api_key)
 
+    async def _transcribe_rest(self, audio_bytes, mime_type, proxy):
+        from aiohttp_socks import ProxyConnector
+        payload = {"contents": [{"parts": [
+            {"inline_data": {"mime_type": mime_type or "audio/ogg",
+                             "data": base64.b64encode(audio_bytes).decode("ascii")}},
+            {"text": "Расшифруй русскую речь. Верни только распознанный текст без пояснений."}
+        ]}], "generationConfig": {"temperature": 0}}
+        connector = ProxyConnector.from_url(proxy)
+        async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=60)) as session:
+            async with session.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
+                headers={"x-goog-api-key": self.api_key}, json=payload,
+            ) as response:
+                if response.status != 200:
+                    logger.error("Gemini REST ASR failed status=%s", response.status)
+                    return None
+                data = await response.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return None
+        return "".join(part.get("text", "") for part in candidates[0].get("content", {}).get("parts", [])
+                       if not part.get("thought")).strip() or None
+
     async def transcribe_voice(
         self, audio_bytes: bytes, mime_type: str = "audio/ogg"
     ) -> str | None:
         """Transcribe voice audio using Gemini 2.5 Flash."""
         try:
+            proxy = os.environ.get("GEMINI_PROXY_URL")
+            if proxy:
+                return await self._transcribe_rest(audio_bytes, mime_type, proxy)
             model = genai.GenerativeModel(self.model)
             mt = (mime_type or "audio/ogg").strip().lower()
 

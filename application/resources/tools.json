@@ -2,29 +2,6 @@
   {
     "type": "function",
     "function": {
-      "name": "get_news",
-      "description": "Получить последние новости MineBridge (макс 20)",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "limit": {
-            "type": "integer",
-            "description": "Количество новостей (макс 20)",
-            "default": 10
-          },
-          "offset": {
-            "type": "integer",
-            "description": "Смещение для пагинации",
-            "default": 0
-          }
-        },
-        "required": []
-      }
-    }
-  },
-  {
-    "type": "function",
-    "function": {
       "name": "web_search",
       "description": "Поиск в интернете для получения актуальной информации",
       "parameters": {

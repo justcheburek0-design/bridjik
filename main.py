@@ -120,12 +120,14 @@ def register_handlers(container: Container):
     dp = container.dispatcher
     deps = container.get_handler_dependencies()
 
+    from application.middleware.dm_contacts import DMContactsMiddleware
+    dp.message.outer_middleware(DMContactsMiddleware(container.ai_service._deps.private_messages))
     dp["container"] = container
     dp.include_router(reminders.router)
     dp.include_router(start.router)
     dp.include_router(user.router)
     dp.include_router(info.router)
-    dp.include_router(server.router)
+    # MineBridge server/player commands are disabled.
     dp.include_router(model.router)
     dp.include_router(admin.router)
     dp.include_router(admin_stickers.router)

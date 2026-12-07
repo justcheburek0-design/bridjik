@@ -86,6 +86,14 @@ class Container:
             rag_service=self.rag_service,
         )
         self.search_archive = SearchArchive(self.config.DATA_DIR / "search.sqlite3", self.telegram_history, self.chat_logs_repo)
+        from application.services.creative_play import CreativePlay
+        from application.services.private_messages import PrivateMessages
+        self.ai_service._deps.creative_play = CreativePlay(self.config.DATA_DIR / "creative_play.sqlite3")
+        self.ai_service._deps.private_messages = PrivateMessages(self.config.DATA_DIR / "private_messages.sqlite3")
+        from application.services.chat_games import ChatGames
+        self.ai_service._deps.chat_games = ChatGames(self.config.DATA_DIR / "chat_games.sqlite3")
+        from application.services.chat_freezes import ChatFreezes
+        self.ai_service._deps.chat_freezes = ChatFreezes(self.config.DATA_DIR / "chat_freezes.sqlite3")
         self.ai_service._deps.search_archive = self.search_archive
         self.ai_service.telegram_history = self.telegram_history
         self.reminders.generate = ReminderAI(self.openai_client, self.config, self.chat_logs_repo, self.telegram_history)

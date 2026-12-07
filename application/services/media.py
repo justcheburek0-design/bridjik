@@ -731,6 +731,16 @@ class MediaService:
         if text is None:
             text = ""
 
+        from application.services.rich_messages import use_rich, send_rich
+        if not any(m.group(1).lower() != 'kb' for m in MEDIA_TAG_RE.finditer(text)) and text.strip() and len(text) <= 30000:
+            rich = await send_rich(user_msg.bot, user_msg, text)
+            if rich is not None:
+                try:
+                    await msg.delete()
+                except TelegramBadRequest:
+                    logger.debug("Could not remove rich-message placeholder")
+                return [(rich["message_id"], text)]
+
         matches = list(MEDIA_TAG_RE.finditer(text))
         logger.info(f"Found {len(matches)} media tags")
 
@@ -766,7 +776,22 @@ class MediaService:
             s = s.strip()
             if not s:
                 return
-            # Convert markdown to Telegram HTML
+            # Media directives must not force adjacent text through the legacy renderer.
+            if len(s) <= 30000:
+                rich = await send_rich(user_msg.bot, user_msg, s)
+                if rich is not None:
+                    last_text_msg = types.Message.model_validate(rich, context={"bot": user_msg.bot})
+                    sent_messages.append((rich["message_id"], s))
+                    if pending_kb is not None:
+                        await last_text_msg.edit_reply_markup(reply_markup=pending_kb)
+                        pending_kb = None
+                    if first_edit:
+                        try:
+                            await msg.delete()
+                        except TelegramBadRequest:
+                            logger.debug("Could not remove rich-message placeholder")
+                    return
+            # Convert markdown to Telegram HTML only on API rejection/oversize.
             s = markdown_to_telegram_html(s)
             parts = [s[i : i + chunk_size] for i in range(0, len(s), chunk_size)]
 

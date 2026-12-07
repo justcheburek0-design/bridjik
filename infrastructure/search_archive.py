@@ -36,7 +36,7 @@ class SearchArchive:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE messages ADD COLUMN {name} {declaration}')
         columns = {r[1] for r in self.db.execute('PRAGMA table_info(coverage)')}
-        for name, declaration in [('retry_after', 'REAL DEFAULT 0'), ('last_error', 'TEXT')]:
+        for name, declaration in [('retry_after', 'REAL DEFAULT 0'), ('last_error', 'TEXT'), ('priority_until', 'REAL DEFAULT 0')]:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE coverage ADD COLUMN {name} {declaration}')
         self.db.commit()
@@ -83,8 +83,10 @@ class SearchArchive:
                 (chat, r[0], r[1], r[3], sent_at, int(r[2])))
         self.db.commit()
 
-    async def embed_pending(self):
-        rows = self.db.execute('SELECT chat,id,text FROM messages WHERE vector IS NULL LIMIT 32').fetchall()
+    async def embed_pending(self, chat=None):
+        rows = self.db.execute('SELECT chat,id,text FROM messages WHERE vector IS NULL'
+                               + (' AND chat=?' if chat is not None else '') + ' LIMIT 64',
+                               (chat,) if chat is not None else ()).fetchall()
         if not rows:
             return
         async with self.busy:
@@ -95,7 +97,15 @@ class SearchArchive:
                              for r, v in zip(rows, vectors)])
         self.db.commit()
 
-    async def rerank(self, query, candidates):
+    def dialogue(self, chat, mid, radius=4):
+        before = self.db.execute('SELECT id,author,text FROM messages WHERE chat=? AND id<? ORDER BY id DESC LIMIT ?',
+                                 (chat, mid, radius)).fetchall()[::-1]
+        after = self.db.execute('SELECT id,author,text FROM messages WHERE chat=? AND id>=? ORDER BY id LIMIT ?',
+                                (chat, mid, radius+1)).fetchall()
+        return [dict(message_id=i, author=a, text=t[:1800], sent_at=self.message_date(t))
+                for i, a, t in before + after]
+
+    async def rerank(self, query, candidates, chat):
         from openai import AsyncOpenAI
         config = self.history.config
         client = AsyncOpenAI(api_key=config.OPENAI_API_KEY, base_url=config.OPENAI_BASE_URL,
@@ -109,7 +119,8 @@ class SearchArchive:
                     'в порядке полезности. Предпочитай исходное утверждение человека пересказам бота. '
                     'Не включай просто похожие слова или случайные реплики. Если совпадений нет, ids пустой.')},
                     {'role': 'user', 'content': json.dumps({'query': query, 'candidates': [
-                        {'id': r[1], 'text': self.content(r[3])[:1800]} for r in candidates]}, ensure_ascii=False)}])
+                        {'id': r[1], 'text': self.content(r[3])[:1800],
+                         'dialogue': self.dialogue(chat, r[1], 2)} for r in candidates]}, ensure_ascii=False)}])
             text = response.choices[0].message.content or ''
             start, end = text.find('{'), text.rfind('}')
             ids = json.loads(text[start:end+1])['ids']
@@ -123,6 +134,9 @@ class SearchArchive:
             return {'error': 'Empty query'}
         if not self.model:
             return {'error': 'Search index is initializing'}
+        self.db.execute('UPDATE coverage SET priority_until=? WHERE chat=?', (time.time()+120, chat))
+        self.db.commit()
+        await self.embed_pending(chat)
         async with self.busy:
             vector = await asyncio.to_thread(lambda: next(iter(self.model.embed([query[:2000]]))))
         # Stream rows to bound memory independently of total archive size.
@@ -142,7 +156,7 @@ class SearchArchive:
         reranked = False
         if best and getattr(self.history.config, 'OPENAI_API_KEY', None):
             try:
-                best = await self.rerank(query, best)
+                best = await self.rerank(query, best, chat)
                 reranked = True
             except Exception as exc:
                 log.warning('search.rerank_failed error=%s', type(exc).__name__)
@@ -150,23 +164,28 @@ class SearchArchive:
         results = []
         for score, mid, author, text in best:
             link = f'https://t.me/c/{str(chat)[4:]}/{mid}' if str(chat).startswith('-100') else None
-            neighbors = self.db.execute('SELECT id,author,text FROM messages WHERE chat=? AND id BETWEEN ? AND ? ORDER BY id',
-                                        (chat, mid-2, mid+2)).fetchall()
+            neighbors = self.dialogue(chat, mid)
             results.append(dict(message_id=mid, author=author, text=text[:3500], sent_at=self.message_date(text), score=round(score, 4),
-                                link=link, neighbors=[dict(message_id=i, author=a, text=t[:1000], sent_at=self.message_date(t)) for i,a,t in neighbors]))
+                                link=link, neighbors=neighbors))
         dates = self.db.execute('SELECT min(sent_at),max(sent_at) FROM messages WHERE chat=?', (chat,)).fetchone()
         return dict(results=results, relevance_verified=reranked, stored=total, indexed=indexed, oldest_message_id=oldest,
                     oldest_message_date=dates[0], newest_message_date=dates[1],
                     current_time=datetime.now(ZoneInfo('Europe/Moscow')).isoformat(),
+                    history_scan_complete=bool(coverage and coverage[0] == 0),
+                    indexing_complete=total == indexed,
+                    instruction='Use dialogue and dates to reconstruct the discussion. If scan or indexing is incomplete, explicitly say search is partial; never equate oldest indexed with oldest accessible.',
                     next_scan_id=coverage[0] if coverage else None,
                     scanned_id_count=coverage[1] if coverage else 0,
                     coverage='Available messages only; ID gaps and inaccessible messages are not recoverable')
 
-    async def backfill(self):
+    async def backfill(self, chat_id=None):
         h = self.history
         if not h.client or time.monotonic() < h.blocked_until:
             return
-        row = self.db.execute('SELECT chat,cursor FROM coverage WHERE cursor>0 AND retry_after<=? ORDER BY scanned LIMIT 1', (time.time(),)).fetchone()
+        row = self.db.execute('SELECT chat,cursor FROM coverage WHERE cursor>0 AND retry_after<=?'
+                              + (' AND chat=?' if chat_id is not None else '')
+                              + ' ORDER BY (priority_until>?) DESC,scanned LIMIT 1',
+                              (time.time(), chat_id, time.time()) if chat_id is not None else (time.time(), time.time())).fetchone()
         if not row:
             return
         chat, cursor = row
@@ -208,7 +227,9 @@ class SearchArchive:
                 if not self.model:
                     await self.initialize()
                 self.seed()
-                await self.embed_pending()
+                for _ in range(4):
+                    await self.embed_pending()
+                    await asyncio.sleep(0)
                 await self.backfill()
             except Exception as exc:
                 log.warning('search.worker_failed error=%s', type(exc).__name__)

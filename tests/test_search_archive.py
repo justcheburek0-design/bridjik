@@ -23,6 +23,15 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(r[0] > 0 for r in archive.db.execute('SELECT retry_after FROM coverage')))
             archive.db.close()
 
+    async def test_dialogue_handles_sparse_ids_and_isolates_chats(self):
+        with tempfile.TemporaryDirectory(dir='/root/.hermes/cache/scratch') as directory:
+            archive = SearchArchive(Path(directory)/'test.sqlite3', SimpleNamespace(), None)
+            archive.ingest(7, [(2, 'A', False, 'вопрос'), (20, 'B', False, 'ответ'),
+                               (90, 'A', False, 'уточнение')])
+            archive.ingest(8, [(19, 'private', False, 'секрет')])
+            self.assertEqual([r['message_id'] for r in archive.dialogue(7, 20)], [2, 20, 90])
+            archive.db.close()
+
     async def test_real_semantic_search_isolation_and_persistence(self):
         with tempfile.TemporaryDirectory(dir='/root/.hermes/cache/scratch') as directory:
             path = Path(directory) / 'search.sqlite3'

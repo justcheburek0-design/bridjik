@@ -286,6 +286,11 @@ class ChatLogsRepository(IChatLogsRepository):
                     return file_id
         return None
 
+    def has_incoming_messages(self, chat_id: int) -> bool:
+        """Return contact evidence without exposing any private message content."""
+        return any(len(item) >= 4 and item[2] is False
+                   for item in self._logs.get(chat_id, ()))
+
     def get_recent_messages(
         self, chat_id: int, limit: int
     ) -> list[

@@ -57,11 +57,14 @@ class TelegramHistory:
 
     async def recent(self, chat_id, limit=200, anchor_id=None):
         local = self.local.get_recent_messages(chat_id, limit)
-        anchor = anchor_id or max((r[0] or 0 for r in local), default=0)
+        # Synthetic/local entries may have no Telegram ID. Keep them in fallback,
+        # but never use them as keys in the numeric remote-history merge.
+        valid_id = lambda value: type(value) is int and value > 0
+        anchor = anchor_id if valid_id(anchor_id) else max((r[0] for r in local if valid_id(r[0])), default=0)
         cached = self.cache.get(chat_id)
-        if cached and time.monotonic() - cached[0] < 15:
-            merged = {r[0]: r for r in cached[1]}
-            merged.update({r[0]: r for r in local})
+        if cached and time.monotonic() - cached[0] < 300:
+            merged = {r[0]: r for r in cached[1] if valid_id(r[0])}
+            merged.update({r[0]: r for r in local if valid_id(r[0])})
             return [merged[mid] for mid in sorted(merged) if mid <= anchor][-limit:]
         if not self.client or not anchor or time.monotonic() < self.blocked_until:
             return local

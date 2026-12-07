@@ -5,6 +5,7 @@ import time
 from aiogram import Router, types
 from aiogram.filters import Command
 
+from application.services.ai import AIService
 from domain.interfaces import IFreezesRepository
 from presentation.decorators import handle_errors
 from presentation.keyboards import KeyboardBuilder
@@ -21,6 +22,16 @@ async def cmd_id(message: types.Message):
         await message.reply("Не удалось определить ID чата")
         return
     await message.reply(f"ID чата: <code>{chat_id}</code>")
+
+
+@router.message(Command("unfreeze"))
+async def cmd_unfreeze(message: types.Message, ai_service: AIService, freezes_repo: IFreezesRepository):
+    """Always allow the sender to restore their own replies without an AI request."""
+    if not message.from_user:
+        return
+    ai_service._deps.chat_freezes.clear(message.chat.id, message.from_user.id)
+    freezes_repo.clear_freeze(message.from_user.id)
+    await message.answer("🔥 Ответы разморожены")
 
 
 @router.message(Command("freeze"))

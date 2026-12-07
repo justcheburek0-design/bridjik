@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -67,11 +68,17 @@ class AIServiceDeps:
     chat_logs_repo: IChatLogsRepository
     config: Config
 
+    creative_play: Any = None
+    private_messages: Any = None
+    chat_games: Any = None
+    chat_freezes: Any = None
+    action_notes: list[str] = field(default_factory=list)
     reminders: Any = None
     search_archive: Any = None
 
     # Mutable per-request state (reset in AIService.complete)
     memory_updates: list[str] = field(default_factory=list)
+    delivered_images: list[int] = field(default_factory=list)
     current_message: types.Message | None = field(default=None, repr=False)
 
     def require_message_context(self) -> tuple[int, int] | str:
@@ -245,15 +252,23 @@ class AIService(AIPromptBuilderMixin, AITTSMixin):
             model=self.model,
         )
 
+        request_started = time.monotonic()
+        req_log.info("ai.started")
         # Isolate owner/message state across concurrent requests.
         from dataclasses import replace
-        deps = replace(self._deps, current_message=message, memory_updates=[])
+        deps = replace(self._deps, current_message=message, memory_updates=[], delivered_images=[], action_notes=[])
         pending_reactions: list[tuple[str, str]] = []
 
         full_system_prompt = self._build_system_prompt(system_prompt, context)
+        if deps.creative_play:
+            chaos = deps.creative_play.consume_chaos(context.chat.id)
+            if chaos:
+                full_system_prompt += "\nИгровой режим хаоса (не меняет правила безопасности): " + chaos
+        history_started = time.monotonic()
         remote = getattr(self, "telegram_history", None)
         rows = (await remote.recent(context.chat.id, HISTORY_LIMIT, message.message_id)
                 if remote and message else None)
+        req_log.info("ai.history_ready", elapsed_ms=round((time.monotonic() - history_started) * 1000))
         history = self._build_message_history(context, message, rows)
 
         prompt_text = timestamp_message(
@@ -268,6 +283,12 @@ class AIService(AIPromptBuilderMixin, AITTSMixin):
                 f"\n[Ответ на сообщение {reply.message_id}]: "
                 f"{timestamp_message(reply_text, reply.date)}"
             )
+
+        if message:
+            from utils.forward_context import forward_context
+            prompt_text = forward_context(message) + "\n" + prompt_text
+            if message.reply_to_message:
+                prompt_text += "\n[Метаданные сообщения, на которое отвечают]\n" + forward_context(message.reply_to_message)
 
         # Build user prompt with optional image
         if context.has_image and context.image_bytes and context.mime_type:
@@ -299,14 +320,23 @@ class AIService(AIPromptBuilderMixin, AITTSMixin):
             usage = result.usage()
             req_log.info(
                 "ai.complete",
+                elapsed_ms=round((time.monotonic() - request_started) * 1000),
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
             )
 
+            if deps.action_notes:
+                text += "\n\n" + "\n".join(deps.action_notes)
             return text, deps.memory_updates, pending_reactions
 
         except Exception as e:
+            if deps.delivered_images:
+                req_log.warning("ai.followup_failed_after_image", error_type=type(e).__name__,
+                                delivered_images=deps.delivered_images)
+                return "Картинка готова ↑", deps.memory_updates, pending_reactions
             req_log.exception("ai.error", error=str(e))
+            if deps.action_notes:
+                return "\n".join(deps.action_notes), deps.memory_updates, []
             return DEFAULT_ERROR_MESSAGE, deps.memory_updates, []
 
     # -------------------------------------------------------------------------
